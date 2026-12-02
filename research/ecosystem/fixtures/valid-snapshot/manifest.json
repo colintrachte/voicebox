@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-11-07T00:00:00Z",
+  "upstream": "jamiepine/voicebox",
+  "upstream_head": "8af7efe62fab8d33e2a5dfbedabaa45f68a5184f",
+  "queries": ["fixture"],
+  "files": ["named-forks.json"],
+  "failures": []
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "source": {
+    "repository": "https://github.com/colintrachte/dev-setup-kit.git",
+    "commit": "698e6f595ef8dc1fd848b246af7fa53eaaca0c78"
+  },
+  "applied_on": "2026-11-07",
+  "mode": "selective-adaptation",
+  "adopted": [
+    "risk-and-planning-boundary",
+    "upstream-take-adapt-refuse-unclear-policy",
+    "read-only-upstream-status",
+    "verification-and-provenance-rules"
+  ],
+  "preserved_project_authority": [
+    ".agents/skills",
+    ".github/workflows",
+    "biome.json",
+    "backend/pyproject.toml",
+    "CONTRIBUTING.md",
+    "justfile"
+  ]
+}

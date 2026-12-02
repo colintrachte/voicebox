@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/colintrachte/voicebox/schemas/snapshot-manifest.schema.json",
+  "title": "Voicebox GitHub harvest snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "created_at", "upstream", "upstream_head", "queries", "files", "failures"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "created_at": { "type": "string", "format": "date-time" },
+    "upstream": { "const": "jamiepine/voicebox" },
+    "upstream_head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "queries": { "type": "array", "items": { "type": "string" } },
+    "files": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "failures": { "type": "array", "items": { "type": "string" } },
+    "counts": {
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 0 }
+    },
+    "rate_limit_at_completion": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": { "type": ["string", "null"] },
+        "remaining": { "type": ["string", "null"] },
+        "reset": { "type": ["string", "null"] }
+      }
+    }
+  }
+}
