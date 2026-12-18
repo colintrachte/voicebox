@@ -2,10 +2,50 @@
 
 import asyncio
 import threading
+from types import SimpleNamespace
 
 import pytest
 
-from backend.backends.mlx_backend import _run_on_mlx_thread
+from backend.backends.mlx_backend import MLXTTSBackend, _run_on_mlx_thread
+from backend.utils import cache
+
+
+@pytest.mark.asyncio
+async def test_mlx_prompt_keeps_the_selected_profile_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache, "_get_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(cache, "_memory_cache", {})
+    backend = MLXTTSBackend()
+    backend.model = object()
+    backend._current_model_size = backend.model_size
+    for name in ("first.wav", "second.wav"):
+        path = tmp_path / name
+        path.write_bytes(b"same audio")
+        prompt, _ = await backend.create_voice_prompt(str(path), "same words")
+        assert prompt["ref_audio"] == str(path)
+
+
+@pytest.mark.asyncio
+async def test_mlx_never_substitutes_another_voice_mid_generation(tmp_path):
+    backend = MLXTTSBackend()
+    backend._current_model_size = backend.model_size
+    path = tmp_path / "reference.wav"
+    prompt = {"ref_audio": str(path), "ref_text": "exact text"}
+    calls = []
+
+    def generate(text, **kwargs):
+        calls.append(kwargs)
+        yield SimpleNamespace(audio=[0.1, 0.2], sample_rate=24000)
+        if "ref_audio" in kwargs:
+            raise RuntimeError("clone failed")
+
+    backend.model = SimpleNamespace(generate=generate)
+    with pytest.raises(FileNotFoundError, match="reference"):
+        await backend.generate("test", prompt)
+    assert not calls
+    path.touch()
+    with pytest.raises(RuntimeError, match="clone failed"):
+        await backend.generate("test", prompt)
+    assert calls == [{"lang_code": "english", **prompt}]
 
 
 class TestMLXThreadAffinity:

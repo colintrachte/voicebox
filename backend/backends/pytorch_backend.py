@@ -144,7 +144,7 @@ class PyTorchTTSBackend:
         audio_path: str,
         reference_text: str,
         use_cache: bool = True,
-    ) -> Tuple[dict, bool]:
+    ) -> tuple[list, bool]:
         """
         Create voice prompt from reference audio.
 
@@ -154,25 +154,36 @@ class PyTorchTTSBackend:
             use_cache: Whether to use cached prompt if available
 
         Returns:
-            Tuple of (voice_prompt_dict, was_cached)
+            Tuple of (Qwen voice clone prompt items, was_cached)
         """
         await self.load_model_async(None)
 
-        # Check cache if enabled
+        # PyTorch Qwen takes a list of prompt items. Passing a plain dict to
+        # generate_voice_clone skips reference-text tokenization. Keep the
+        # disk representation tensor-only so weights_only=True can read it.
         if use_cache:
-            cache_key = get_cache_key(audio_path, reference_text)
-            cached_prompt = get_cached_voice_prompt(cache_key)
-            if cached_prompt is not None:
-                # Cache stores as torch.Tensor but actual prompt is dict
-                # Convert if needed
-                if isinstance(cached_prompt, dict):
-                    # For PyTorch backend, the dict should contain tensors, not file paths
-                    # So we can safely return it
-                    return cached_prompt, True
-                elif isinstance(cached_prompt, torch.Tensor):
-                    # Legacy cache format - convert to dict
-                    # This shouldn't happen in practice, but handle it
-                    return {"prompt": cached_prompt}, True
+            from qwen_tts import VoiceClonePromptItem
+
+            digest = await asyncio.to_thread(get_cache_key, audio_path, reference_text)
+            # Legacy tensor/dict entries and MLX path prompts share a bare
+            # digest and cannot establish model identity. Leave those alone.
+            device_type = str(self.device).split(":")[0]
+            cache_key = f"qwen_pt_{self.model_size}_{device_type}_{digest}"
+            cached = await asyncio.to_thread(get_cached_voice_prompt, cache_key)
+            if (
+                isinstance(cached, dict)
+                and isinstance(cached.get("ref_code"), torch.Tensor)
+                and isinstance(cached.get("ref_spk_embedding"), torch.Tensor)
+            ):
+                return [
+                    VoiceClonePromptItem(
+                        ref_code=cached["ref_code"],
+                        ref_spk_embedding=cached["ref_spk_embedding"],
+                        x_vector_only_mode=False,
+                        icl_mode=True,
+                        ref_text=reference_text,
+                    )
+                ], True
 
         def _create_prompt_sync():
             """Run synchronous voice prompt creation in thread pool."""
@@ -189,10 +200,16 @@ class PyTorchTTSBackend:
         # Run blocking operation in thread pool
         voice_prompt_items = await asyncio.to_thread(_create_prompt_sync)
 
-        # Cache if enabled
-        if use_cache:
-            cache_key = get_cache_key(audio_path, reference_text)
-            cache_voice_prompt(cache_key, voice_prompt_items)
+        # One reference path produces one ICL item. Qwen moves these tensors
+        # to the talker device at inference, so idle profiles need no VRAM.
+        if use_cache and len(voice_prompt_items) == 1:
+            item = voice_prompt_items[0]
+            if isinstance(item, VoiceClonePromptItem) and item.icl_mode and item.ref_code is not None:
+                tensors = {
+                    "ref_code": item.ref_code.detach().cpu(),
+                    "ref_spk_embedding": item.ref_spk_embedding.detach().cpu(),
+                }
+                await asyncio.to_thread(cache_voice_prompt, cache_key, tensors)
 
         return voice_prompt_items, False
 

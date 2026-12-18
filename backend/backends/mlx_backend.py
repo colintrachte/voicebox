@@ -184,16 +184,14 @@ class MLXTTSBackend:
         if use_cache:
             cache_key = get_cache_key(audio_path, reference_text)
             cached_prompt = get_cached_voice_prompt(cache_key)
-            if cached_prompt is not None:
-                # Return cached prompt (should be dict format)
-                if isinstance(cached_prompt, dict):
-                    # Validate that the cached audio file still exists
-                    cached_audio_path = cached_prompt.get("ref_audio") or cached_prompt.get("ref_audio_path")
-                    if cached_audio_path and Path(cached_audio_path).exists():
-                        return cached_prompt, True
-                    else:
-                        # Cached file no longer exists, invalidate cache
-                        logger.warning("Cached audio file not found: %s, regenerating prompt", cached_audio_path)
+            # Return a cached dict only when its audio file still exists.
+            if isinstance(cached_prompt, dict):
+                cached_audio_path = cached_prompt.get("ref_audio") or cached_prompt.get("ref_audio_path")
+                if cached_audio_path == str(audio_path) and Path(cached_audio_path).is_file():
+                    return cached_prompt, True
+                # A deleted file or matching bytes under a different
+                # profile must not redirect generation to another path.
+                logger.debug("Cached reference path changed, regenerating prompt")
 
         # MLX voice prompt format - store audio path and text
         # The model will process this during generation
@@ -204,7 +202,6 @@ class MLXTTSBackend:
 
         # Cache if enabled
         if use_cache:
-            cache_key = get_cache_key(audio_path, reference_text)
             cache_voice_prompt(cache_key, voice_prompt_items)
 
         return voice_prompt_items, False
@@ -239,7 +236,7 @@ class MLXTTSBackend:
             """Run synchronous generation in thread pool."""
             # Bind the model once so an inline unload_model() from another
             # thread mid-generation cannot turn a later self.model read into
-            # None (the fallback path below runs seconds into a request).
+            # None (the generator can yield seconds into a request).
             model = self.model
             try:
                 # MLX generate() returns a generator yielding GenerationResult objects
@@ -258,52 +255,31 @@ class MLXTTSBackend:
                 ref_audio = voice_prompt.get("ref_audio") or voice_prompt.get("ref_audio_path")
                 ref_text = voice_prompt.get("ref_text", "")
 
-                # Validate that the audio file exists
-                if ref_audio and not Path(ref_audio).exists():
-                    logger.warning("Audio file not found: %s", ref_audio)
-                    logger.warning("This may be due to a cached voice prompt referencing a deleted temp file.")
-                    logger.warning("Regenerating without voice prompt.")
-                    ref_audio = None
+                # A missing (possibly cached temporary) reference must not
+                # silently substitute an unrelated voice.
+                if ref_audio and not Path(ref_audio).is_file():
+                    raise FileNotFoundError("Voice reference audio is missing. Restore or replace the profile sample.")
 
                 # Inference runs with the process's default HF_HUB_OFFLINE
                 # state. Forcing offline here (previously used to avoid lazy
                 # mlx_audio lookups hanging when the network drops mid-inference,
                 # issue #462) regressed online users because libraries make
                 # legitimate metadata calls during generation.
-                try:
-                    if ref_audio:
-                        # Check if generate accepts ref_audio parameter
-                        import inspect
+                # Pass the reference even to wrappers accepting **kwargs.
+                # Propagate unsupported arguments and mid-stream failures.
+                # Retrying without the prompt can append a second speaker
+                # to audio already yielded by the failed clone.
+                reference = {"ref_audio": ref_audio, "ref_text": ref_text} if ref_audio else {}
+                for result in model.generate(text, lang_code=lang, **reference):
+                    if audio_chunks and sample_rate != result.sample_rate:
+                        raise RuntimeError("MLX changed sample rate during generation.")
+                    audio_chunks.append(np.array(result.audio, dtype=np.float32))
+                    sample_rate = result.sample_rate
 
-                        sig = inspect.signature(model.generate)
-                        if "ref_audio" in sig.parameters:
-                            # Generate with voice cloning
-                            for result in model.generate(text, ref_audio=ref_audio, ref_text=ref_text, lang_code=lang):
-                                audio_chunks.append(np.array(result.audio))
-                                sample_rate = result.sample_rate
-                        else:
-                            # Fallback: generate without voice cloning
-                            for result in model.generate(text, lang_code=lang):
-                                audio_chunks.append(np.array(result.audio))
-                                sample_rate = result.sample_rate
-                    else:
-                        # No voice prompt, generate normally
-                        for result in model.generate(text, lang_code=lang):
-                            audio_chunks.append(np.array(result.audio))
-                            sample_rate = result.sample_rate
-                except Exception as e:
-                    # If voice cloning fails, try without it
-                    logger.warning("Voice cloning failed, generating without voice prompt: %s", e)
-                    for result in model.generate(text, lang_code=lang):
-                        audio_chunks.append(np.array(result.audio))
-                        sample_rate = result.sample_rate
-
-                # Concatenate all chunks
-                if audio_chunks:
-                    audio = np.concatenate([np.asarray(chunk, dtype=np.float32) for chunk in audio_chunks])
-                else:
-                    # Fallback: empty audio
-                    audio = np.array([], dtype=np.float32)
+                # Concatenate all chunks only after a complete generation.
+                if not audio_chunks:
+                    raise RuntimeError("MLX returned no audio for this text.")
+                audio = np.concatenate(audio_chunks)
 
                 return audio, sample_rate
             finally:

@@ -4,9 +4,11 @@ Voice prompt caching utilities.
 
 import hashlib
 import logging
-import torch
+import tempfile
 from pathlib import Path
-from typing import Optional, Union, Dict, Any
+from typing import Any
+
+import torch
 
 from .. import config
 
@@ -19,7 +21,7 @@ def _get_cache_dir() -> Path:
 
 
 # In-memory cache - can store dict (voice prompt) or tensor (legacy)
-_memory_cache: dict[str, Union[torch.Tensor, Dict[str, Any]]] = {}
+_memory_cache: dict[str, torch.Tensor | dict[str, Any]] = {}
 
 
 def get_cache_key(audio_path: str, reference_text: str) -> str:
@@ -33,20 +35,17 @@ def get_cache_key(audio_path: str, reference_text: str) -> str:
     Returns:
         Cache key (MD5 hash)
     """
-    # Read audio file
+    # Hash audio and transcript in the original order without materializing a
+    # second full recording for the concatenated bytes.
     with open(audio_path, "rb") as f:
-        audio_bytes = f.read()
-
-    # Combine audio bytes and text
-    combined = audio_bytes + reference_text.encode("utf-8")
-
-    # Generate hash
-    return hashlib.md5(combined).hexdigest()
+        digest = hashlib.file_digest(f, "md5")
+    digest.update(reference_text.encode("utf-8"))
+    return digest.hexdigest()
 
 
 def get_cached_voice_prompt(
     cache_key: str,
-) -> Optional[Union[torch.Tensor, Dict[str, Any]]]:
+) -> torch.Tensor | dict[str, Any] | None:
     """
     Get cached voice prompt if available.
 
@@ -57,8 +56,9 @@ def get_cached_voice_prompt(
         Cached voice prompt (dict or tensor) or None
     """
     # Check in-memory cache
-    if cache_key in _memory_cache:
-        return _memory_cache[cache_key]
+    cached = _memory_cache.get(cache_key)
+    if cached is not None:
+        return cached
 
     # Check disk cache
     cache_file = _get_cache_dir() / f"{cache_key}.prompt"
@@ -67,16 +67,17 @@ def get_cached_voice_prompt(
             prompt = torch.load(cache_file, weights_only=True)
             _memory_cache[cache_key] = prompt
             return prompt
-        except Exception:
-            # Cache file corrupted, delete it
-            cache_file.unlink()
+        except Exception as exc:
+            # A failed read can also be a transient sharing conflict. Leave
+            # replacement of corrupt files to the next successful encoding.
+            logger.debug("Cannot read voice prompt %s: %s", cache_key, exc)
 
     return None
 
 
 def cache_voice_prompt(
     cache_key: str,
-    voice_prompt: Union[torch.Tensor, Dict[str, Any]],
+    voice_prompt: torch.Tensor | dict[str, Any],
 ) -> None:
     """
     Cache voice prompt to memory and disk.
@@ -88,9 +89,20 @@ def cache_voice_prompt(
     # Store in memory
     _memory_cache[cache_key] = voice_prompt
 
-    # Store on disk (torch.save can handle both dicts and tensors)
-    cache_file = _get_cache_dir() / f"{cache_key}.prompt"
-    torch.save(voice_prompt, cache_file)
+    # torch.save handles dicts and tensors. Publish only a complete file so
+    # concurrent readers cannot mistake an in-progress write for corruption.
+    temp_path = None
+    try:
+        cache_file = _get_cache_dir() / f"{cache_key}.prompt"
+        with tempfile.NamedTemporaryFile(dir=cache_file.parent, delete=False) as tmp:
+            temp_path = Path(tmp.name)
+            torch.save(voice_prompt, tmp)
+        temp_path.replace(cache_file)
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Could not persist voice prompt %s: %s", cache_key, exc)
+    finally:
+        if temp_path:
+            temp_path.unlink(missing_ok=True)
 
 
 def clear_voice_prompt_memory_cache() -> None:
