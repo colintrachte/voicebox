@@ -117,24 +117,21 @@ class OpenAICompatLLMBackend:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         url = f"{self.endpoint}/chat/completions"
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False, trust_env=False) as client:
             try:
                 response = await client.post(url, headers=headers, json=payload)
+                # Preserve same-origin endpoint moves. Never forward a transcript
+                # or credentials to another host, port or protocol.
+                if response.status_code in (307, 308) and response.next_request:
+                    target = response.next_request.url
+                    source = response.request.url
+                    if (target.scheme, target.host, target.port) == (source.scheme, source.host, source.port):
+                        response = await client.send(response.next_request)
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
-                # Truncate the body — some servers echo the whole prompt in
-                # error responses, and log files fill up fast otherwise.
-                body_preview = exc.response.text[:500]
-                logger.error(
-                    "OpenAI-compat endpoint %s returned %d: %s",
-                    url,
-                    exc.response.status_code,
-                    body_preview,
-                )
-                raise RuntimeError(
-                    f"Custom LLM endpoint {url} returned HTTP {exc.response.status_code}: "
-                    f"{body_preview[:200] or exc.response.reason_phrase}"
-                ) from exc
+                # A server can echo the whole prompt in its error body.
+                logger.error("OpenAI-compat endpoint %s returned %d", url, exc.response.status_code)
+                raise RuntimeError(f"Custom LLM endpoint {url} returned HTTP {exc.response.status_code}") from exc
             except httpx.RequestError as exc:
                 logger.error("OpenAI-compat endpoint %s request failed: %s", url, exc)
                 raise RuntimeError(
@@ -145,10 +142,10 @@ class OpenAICompatLLMBackend:
                 data = response.json()
             except ValueError as exc:
                 raise RuntimeError(
-                    f"Custom LLM endpoint {url} returned a non-JSON body: {response.text[:200]}"
+                    f"Custom LLM endpoint {url} returned a non-JSON body"
                 ) from exc
 
-        return _extract_content(data, url)
+        return _extract_content(data, url, self.model)
 
 
 def _build_messages(
@@ -175,28 +172,38 @@ def _build_messages(
     return messages
 
 
-def _extract_content(data: dict, url: str) -> str:
+def _extract_content(data: dict, url: str, expected_model: str | None = None) -> str:
     """Pull the assistant text out of a parsed chat-completion response.
 
     Prefers the modern ``choices[0].message.content`` field but falls
     back to the legacy ``choices[0].text`` layout for servers that still
     return the text-completion shape from the chat endpoint. Raises
     ``ValueError`` when neither field is present so the failure surfaces
-    with the offending URL and payload for debugging.
+    with the endpoint for debugging. Keep transcript data out of errors.
     """
-    choices = data.get("choices") or []
-    if not choices:
-        raise ValueError(f"No choices in response from {url}: {data!r}")
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError(f"No choices in response from {url}")
 
     first = choices[0]
+    if first.get("finish_reason") != "stop":
+        raise ValueError(f"Incomplete completion from {url}")
+    if (
+        expected_model
+        and httpx.URL(url).host in {"localhost", "127.0.0.1", "::1"}
+        and data.get("model") != expected_model
+    ):
+        raise ValueError(f"Unverified local model in response from {url}")
     message = first.get("message") or {}
+    if not isinstance(message, dict):
+        raise ValueError(f"Invalid message from {url}")
     content = message.get("content")
     if content is None:
         # Fallback: some servers still return the legacy text-completion
         # shape (``choices[0].text``) even from the chat endpoint.
         content = first.get("text")
     if content is None:
-        raise ValueError(f"No content in response from {url}: {data!r}")
+        raise ValueError(f"No content in response from {url}")
     if not isinstance(content, str):
         # Vision-capable and tool-use servers sometimes return the content as
         # an array of typed parts instead of a bare string. Refinement /
@@ -204,6 +211,8 @@ def _extract_content(data: dict, url: str) -> str:
         # of tripping ``AttributeError`` on ``.strip()`` and burying the
         # shape mismatch.
         raise ValueError(
-            f"Unexpected content type {type(content).__name__} in response from {url}: {data!r}"
+            f"Unexpected content type {type(content).__name__} in response from {url}"
         )
+    if not content.strip():
+        raise ValueError(f"Empty text in response from {url}")
     return content.strip()

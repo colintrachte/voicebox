@@ -78,8 +78,8 @@ class FakeOpenAIServer:
         self.httpd.server_close()
 
 
-def _chat_reply(text: str):
-    return 200, {"choices": [{"message": {"role": "assistant", "content": text}}]}
+def _chat_reply(text: str, model: str = "m"):
+    return 200, {"model": model, "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}]}
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +91,7 @@ def _clean_backends():
 
 @pytest.mark.asyncio
 async def test_generate_sends_openai_chat_shape_with_bearer_and_examples():
-    with FakeOpenAIServer(lambda *_: _chat_reply("  Refined text.  ")) as server:
+    with FakeOpenAIServer(lambda *_: _chat_reply("  Refined text.  ", "my-model")) as server:
         backend = OpenAICompatLLMBackend(
             endpoint=server.base_url + "/",
             model="my-model",
@@ -132,7 +132,7 @@ async def test_generate_without_api_key_sends_no_authorization_header():
 
 @pytest.mark.asyncio
 async def test_generate_accepts_legacy_text_completion_shape():
-    with FakeOpenAIServer(lambda *_: (200, {"choices": [{"text": " legacy "}]})) as server:
+    with FakeOpenAIServer(lambda *_: (200, {"model": "m", "choices": [{"finish_reason": "stop", "text": " legacy "}]})) as server:
         backend = OpenAICompatLLMBackend(endpoint=server.base_url, model="m")
         assert await backend.generate(prompt="x") == "legacy"
 
@@ -146,7 +146,7 @@ async def test_http_error_surfaces_as_runtime_error_naming_the_endpoint():
     message = str(excinfo.value)
     assert "HTTP 401" in message
     assert server.base_url in message
-    assert "bad key" in message
+    assert "bad key" not in message
 
 
 @pytest.mark.asyncio
@@ -281,7 +281,7 @@ def test_routes_round_trip_through_fake_server(tmp_path):
     app.dependency_overrides[get_db] = _db
     client = TestClient(app)
 
-    with FakeOpenAIServer(lambda *_: _chat_reply("Hello from remote.")) as server:
+    with FakeOpenAIServer(lambda *_: _chat_reply("Hello from remote.", "remote-model")) as server:
         res = client.put(
             "/settings/captures",
             json={
@@ -340,7 +340,7 @@ async def test_generate_follows_redirects():
 async def test_refinement_and_personality_record_remote_model_label():
     from backend.services import personality, refinement
 
-    with FakeOpenAIServer(lambda *_: _chat_reply("Refined.")) as server:
+    with FakeOpenAIServer(lambda *_: _chat_reply("Refined.", "remote-model")) as server:
         set_llm_config(server.base_url, "remote-model", None)
         text, size = await refinement.refine_transcript(
             "um hello", refinement.RefinementFlags(), model_size="0.6B"
@@ -348,3 +348,24 @@ async def test_refinement_and_personality_record_remote_model_label():
         assert (text, size) == ("Refined.", "remote-model")
         result = await personality.rewrite_as_profile("A pirate.", "hello", model_size="0.6B")
         assert result.model_size == "remote-model"
+
+
+@pytest.mark.asyncio
+async def test_redirect_cannot_forward_prompt_to_another_origin():
+    with FakeOpenAIServer(lambda *_: _chat_reply("unexpected")) as other:
+        with FakeOpenAIServer(lambda *_: (307, {"location": other.base_url})) as server:
+            backend = OpenAICompatLLMBackend(endpoint=server.base_url, model="m", api_key="test")
+            with pytest.raises(RuntimeError, match="307"):
+                await backend.generate(prompt="private")
+        assert not other.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "model", "text"), [("length", "m", "part"), ("stop", "other", "wrong"), ("stop", "m", " ")])
+async def test_unusable_local_reply(reason, model, text):
+    status, reply = _chat_reply(text, model)
+    reply["choices"][0]["finish_reason"] = reason
+    with FakeOpenAIServer(lambda *_: (status, reply)) as server:
+        backend = OpenAICompatLLMBackend(endpoint=server.base_url, model="m")
+        with pytest.raises(ValueError, match="Incomplete|Unverified|Empty"):
+            await backend.generate(prompt="synthetic")
