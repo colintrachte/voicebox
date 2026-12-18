@@ -16,6 +16,11 @@ def test_kokoro_engine_does_not_use_generic_trim():
     assert config.needs_trim is False
 
 
+def test_trim_preserves_speech_in_final_partial_frame():
+    speech = np.full(24_137, 0.2, dtype=np.float32)
+    np.testing.assert_array_equal(trim_tts_output(speech, fade_ms=0), speech)
+
+
 def test_trim_tts_output_edge_only_keeps_internal_gaps():
     """With max_internal_silence_ms=None only the edges are trimmed."""
     sr = 24000

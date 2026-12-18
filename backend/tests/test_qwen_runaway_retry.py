@@ -54,6 +54,13 @@ def test_trailing_silence_is_not_a_runaway():
     )
 
 
+@pytest.mark.parametrize(("frames", "expected"), [(99, False), (100, True)])
+def test_runaway_threshold_across_analysis_blocks(frames, expected):
+    speech = np.full(250 * 20, 0.2, dtype=np.float32)
+    gap = np.zeros(frames * 20, dtype=np.float32)
+    assert has_tts_runaway(np.concatenate([speech, gap, speech]), SAMPLE_RATE) is expected
+
+
 @pytest.mark.asyncio
 async def test_runaway_chunk_is_retried_as_smaller_chunks():
     class FakeBackend:

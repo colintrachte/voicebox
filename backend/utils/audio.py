@@ -110,6 +110,19 @@ def save_audio(
         raise OSError(f"Failed to save audio to {path}: {e}") from e
 
 
+def _frame_rms(audio: np.ndarray, frame_len: int) -> np.ndarray:
+    """Compute RMS over complete mono frames with bounded scratch space."""
+    count = len(audio) // frame_len
+    frames = audio[: count * frame_len].reshape(count, -1)
+    rms = np.empty(count, dtype=np.float64)
+    # Avoid squaring an entire runaway recording in memory at once.
+    block_size = 256
+    for start in range(0, count, block_size):
+        block = frames[start : start + block_size]
+        rms[start : start + block_size] = np.sqrt(np.mean(block**2, axis=1))
+    return rms
+
+
 def has_tts_runaway(
     audio: np.ndarray,
     sample_rate: int = 24000,
@@ -127,24 +140,12 @@ def has_tts_runaway(
     if frame_len == 0 or len(audio) < frame_len:
         return False
 
-    n_frames = len(audio) // frame_len
     threshold_linear = 10 ** (silence_threshold_db / 20)
     max_silence_frames = int(max_internal_silence_ms / frame_ms)
-    seen_speech = False
-    consecutive_silence = 0
-
-    for i in range(n_frames):
-        frame = audio[i * frame_len : (i + 1) * frame_len]
-        is_speech = np.sqrt(np.mean(frame**2)) >= threshold_linear
-        if is_speech:
-            if seen_speech and consecutive_silence >= max_silence_frames:
-                return True
-            seen_speech = True
-            consecutive_silence = 0
-        elif seen_speech:
-            consecutive_silence += 1
-
-    return False
+    speech = np.flatnonzero(_frame_rms(audio, frame_len) >= threshold_linear)
+    # Only gaps bounded by speech on both sides count. Adjacent speech
+    # indices are one frame apart even when there is no silence.
+    return bool(np.any(np.diff(speech) > max_silence_frames))
 
 
 def trim_tts_output(
@@ -184,13 +185,13 @@ def trim_tts_output(
     n_frames = len(audio) // frame_len
     threshold_linear = 10 ** (silence_threshold_db / 20)
 
-    # Compute per-frame RMS
-    rms = np.array(
-        [
-            np.sqrt(np.mean(audio[i * frame_len : (i + 1) * frame_len] ** 2))
-            for i in range(n_frames)
-        ]
-    )
+    # Compute per-frame RMS, including the final partial frame so a short
+    # ending isn't discarded merely because the clip isn't frame-aligned.
+    rms = _frame_rms(audio, frame_len)
+    tail = audio[n_frames * frame_len :]
+    if tail.size:
+        rms = np.append(rms, np.sqrt(np.mean(tail**2)))
+        n_frames += 1
     is_speech = rms >= threshold_linear
 
     # Find first speech frame
