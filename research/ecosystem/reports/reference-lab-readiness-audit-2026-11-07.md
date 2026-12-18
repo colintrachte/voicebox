@@ -11,6 +11,96 @@ transcription, model lifecycle, generation state and Qwen quality, and traced th
 candidates through current `main`. No dependencies, builds, models or application processes were
 used.
 
+## Implementation follow-up, 2026-12-15
+
+The findings below describe the November snapshot. This follow-up records the downstream
+changes against `c393821`. The accepted Voice AI Study ADR-002 keeps masters, trials, ratings
+and promotion receipts outside Voicebox. No schema, model download or experiment UI is required.
+
+### Behavior to preserve on upstream sync
+
+- Profile transcription and MCP share the saved Capture model preference. A request override
+  wins, regardless of which model was last loaded. MCP still requires the model locally.
+  HTTP 202 means a download is pending. Retry after completion. The profile forms ignore stale
+  drafts when the selected recording or manually edited transcript changes.
+- PyTorch Qwen caches the single ICL prompt's speech codes and speaker embedding as CPU tensors.
+  Hits reconstruct the Qwen prompt item with the exact transcript. A plain dictionary skips
+  reference-text tokenization in the [Qwen implementation](https://github.com/QwenLM/Qwen3-TTS/blob/main/qwen_tts/inference/qwen3_tts_model.py).
+  The key separates model sizes and device types. Old unqualified entries are left in place.
+  These keys identify reusable inputs, not an immutable checkpoint revision or a trial receipt.
+- MLX keeps the selected reference path and propagates clone failures. Retrying without the
+  reference could mix a partial clone with a different speaker. This is distinct from the
+  unresolved reference-prefix report in issue #604. No arbitrary prefix trim was added.
+- Queued and streamed generations use registered model sizes. TADA's implicit default is 1B.
+  Explicit cross-engine sizes fail early except for the legacy schema default. Existing history
+  is unchanged. The history schema still cannot reproduce every chunk or effects setting.
+- Chunk boundaries retain complete expression tags that fit the budget and recognize dotted
+  abbreviations, times and prices. Empty chunks and changes of sample rate are errors during
+  synthesis. The trim path includes the final partial frame. Verify spoken words by listening.
+
+### Evidence and disposition
+
+Reviewed locally on 2026-12-15. Adapted the configured-STT intent of
+[Dustin Loring, voicebox-ai/voicebox](https://github.com/voicebox-ai/voicebox/commit/6ad7f05cf7acca6e51e8699ae506b86a9008131a)
+in `services/transcribe.py`, the transcription route and MCP. Adapted stale-result protection
+from xcad's [sample validation](https://github.com/ChristianLempa/voicebox/commit/b6655f11fea8e988ef79709a3c6d10a3f830b0ef)
+and [follow-up](https://github.com/ChristianLempa/voicebox/commit/98d5a20ed9be98c757f21fea9563b7de19d9b701)
+in ProfileForm and SampleUpload. All three revisions carry the MIT license. No cherry-picks
+or additional browser transcoding. Retain server-side validation and normal multi-sample profiles.
+
+Windows CPU microbenchmarks used Python 3.12.13 and NumPy 1.26.4. Times are medians.
+
+| Operation | Baseline | Changed | Check |
+| --- | ---: | ---: | --- |
+| Join 128 two-second mono clips, 50 ms overlap | 231.45 ms | 4.65 ms | Identical sample bytes |
+| Peak traced allocations during that join | 45.54 MiB | 22.88 MiB | Input buffers excluded |
+| Join the same clips without overlap | 237.61 ms | 4.31 ms | Identical sample bytes |
+| Detect runaway on a 60-second fixture | 14.22 ms | 0.39 ms | Both returned false |
+| Trim that fixture | 12.80 ms | 1.22 ms | Identical sample bytes |
+| Encoder calls for three identical Qwen requests | 3 | 1 | Simulated encoder, real prompt class, memory cleared before third call |
+
+For joins, use seven timed calls after warmup and measure one separate call with
+`tracemalloc`. Generate 16 then 128 clips from the same NumPy generator seeded with 115,
+48,000 standard-normal float32 samples each at 24 kHz. For detection and trim, use 11 calls
+over 60 seconds at 24 kHz, seed 1, standard-normal float32 scaled by 0.1 with the first
+5,000 and last 16,342 samples zeroed. These measurements exclude synthesis. The Qwen probe
+used the installed qwen-tts 0.1.1 class with synthetic tensors. GPU latency, peak VRAM,
+pronunciation, identity and reference leakage still require controlled model runs.
+
+### Verification on this checkout
+
+The offline CPU suite finished with 399 passed, 10 skipped and one slow test deselected.
+Run from the repository root with Python 3.12, `backend` on `PYTHONPATH`, isolated data
+and model directories, and `HF_HUB_OFFLINE=1`. The pytest selection was
+
+```text
+python -m pytest -p no:cacheprovider -q --tb=short --disable-warnings backend/tests -m "not slow"
+  --ignore=backend/tests/test_generation_download.py --ignore=backend/tests/test_whisper_download.py
+  --ignore=backend/tests/test_qwen_download.py --ignore=backend/tests/test_all_models_e2e.py
+  --ignore=backend/tests/test_openai_compat_integration.py -rs
+```
+
+The exclusions cover live services, model operations and ROCm packaging. Skips cover
+Python 3.13, native MLX, FFmpeg, OmniVoice and the optional ROCm install. Generated OpenAPI
+for the three affected routers matched the baseline across all 19 paths. Typecheck,
+web build and changed-file Biome lint passed. Full `bun run check` retained 317 errors.
+Ruff reported 97 findings across touched Python files, down from 127, with no new
+diagnostic codes or messages per file. No desktop launch or listening trial was performed.
+
+### Commercial distribution check
+
+The fork is MIT. [Qwen Base weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base)
+and [Qwen code](https://github.com/QwenLM/Qwen3-TTS) carry Apache-2.0, and
+[Whisper turbo](https://huggingface.co/openai/whisper-large-v3-turbo) carries MIT.
+Preserve applicable notices and check the exact artifacts packaged for release.
+The study's licensing table misses an existing dependency in `backend/build_binary.py`.
+The installed [Pedalboard](https://github.com/spotify/pedalboard) 0.9.20 metadata declares
+GPLv3. Review source and license obligations for the actual bundled distribution before
+shipping. The [F5 checkpoint](https://huggingface.co/SWivid/F5-TTS) carries a noncommercial
+license and was excluded. For commercial audio, track permission for the voice, recording
+and script separately from software licenses. See [Responsible Use](../../../RESPONSIBLE_USE.md)
+and the [US Copyright Office reports on replicas and AI output](https://www.copyright.gov/ai/).
+
 ## Executive finding
 
 The initial fork shortlist substantially overstates the amount of old code worth importing.
