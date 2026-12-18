@@ -53,6 +53,22 @@ def _resolve_generation_engine(data: models.GenerationRequest, profile) -> str:
     return data.engine or profiles.default_engine_for_profile(profile)
 
 
+def _resolve_generation_size(engine: str, requested: str | None) -> str | None:
+    """Match the registry order used for bare engines in the OpenAI-compatible route."""
+    from ..backends import get_tts_model_configs
+
+    sizes = [cfg.model_size for cfg in get_tts_model_configs() if cfg.engine == engine]
+    if len(sizes) <= 1:
+        return None
+    if requested in sizes:
+        return requested
+    # The REST schema and older clients supply Qwen's default even for TADA.
+    # Its backend falls back to the first variant. Record what actually runs.
+    if requested is None or requested == models.GenerationRequest.model_fields["model_size"].default:
+        return sizes[0]
+    raise HTTPException(status_code=400, detail=f"Invalid size '{requested}' for {engine}. Choose {', '.join(sizes)}.")
+
+
 @router.post("/generate", response_model=models.GenerationResponse)
 async def generate_speech(
     data: models.GenerationRequest,
@@ -66,15 +82,13 @@ async def generate_speech(
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
 
-    from ..backends import engine_has_model_sizes
-
     engine = _resolve_generation_engine(data, profile)
     try:
         profiles.validate_profile_engine(profile, engine)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    model_size = (data.model_size or "1.7B") if engine_has_model_sizes(engine) else None
+    model_size = _resolve_generation_size(engine, data.model_size)
 
     text = data.text
     source = "manual"
@@ -100,7 +114,7 @@ async def generate_speech(
         generation_id=generation_id,
         status="generating",
         engine=engine,
-        model_size=model_size if engine_has_model_sizes(engine) else None,
+        model_size=model_size,
         source=source,
     )
 
@@ -338,8 +352,8 @@ async def stream_speech(
         profiles.validate_profile_engine(profile, engine)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    model_size = _resolve_generation_size(engine, data.model_size) or "default"
     tts_model = get_tts_backend_for_engine(engine)
-    model_size = data.model_size or "1.7B"
 
     await ensure_model_cached_or_raise(engine, model_size)
     await load_engine_model(engine, model_size)
