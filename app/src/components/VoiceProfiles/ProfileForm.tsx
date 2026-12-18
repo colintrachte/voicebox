@@ -187,10 +187,13 @@ export function ProfileForm() {
 
   // Validate audio duration when file is selected
   useEffect(() => {
+    let current = true;
     if (selectedFile && selectedFile instanceof File) {
       setIsValidatingAudio(true);
+      setAudioDuration(null);
       getAudioDuration(selectedFile as File & { recordedDuration?: number })
         .then((duration) => {
+          if (!current) return;
           setAudioDuration(duration);
           if (duration > MAX_AUDIO_DURATION_SECONDS) {
             form.setError('sampleFile', {
@@ -205,6 +208,7 @@ export function ProfileForm() {
           }
         })
         .catch((error) => {
+          if (!current) return;
           console.error('Failed to get audio duration:', error);
           setAudioDuration(null);
           const isRecordedFile =
@@ -221,12 +225,16 @@ export function ProfileForm() {
           }
         })
         .finally(() => {
-          setIsValidatingAudio(false);
+          if (current) setIsValidatingAudio(false);
         });
     } else {
+      setIsValidatingAudio(false);
       setAudioDuration(null);
       form.clearErrors('sampleFile');
     }
+    return () => {
+      current = false;
+    };
   }, [selectedFile, form, t]);
 
   const {
@@ -412,7 +420,7 @@ export function ProfileForm() {
       setSelectedPresetVoiceId('');
     }
   }, [presetVoices, selectedPresetVoiceId]);
-  async function handleTranscribe() {
+  function handleTranscribe() {
     const file = form.getValues('sampleFile');
     if (!file) {
       toast({
@@ -423,19 +431,27 @@ export function ProfileForm() {
       return;
     }
 
-    try {
-      const language = form.getValues('language');
-      const result = await transcribe.mutateAsync({ file, language });
-
-      form.setValue('referenceText', result.text, { shouldValidate: true });
-    } catch (error) {
-      toast({
-        title: t('profileForm.toast.transcribeFailed'),
-        description:
-          error instanceof Error ? error.message : t('profileForm.toast.transcribeFailedFallback'),
-        variant: 'destructive',
-      });
-    }
+    const { language, referenceText } = form.getValues();
+    const isCurrent = () =>
+      file === form.getValues('sampleFile') && language === form.getValues('language');
+    transcribe.mutate(
+      { file, language },
+      {
+        onSuccess: ({ text }) => {
+          if (isCurrent() && referenceText === form.getValues('referenceText')) {
+            form.setValue('referenceText', text, { shouldValidate: true });
+          }
+        },
+        onError: (error) => {
+          if (!isCurrent()) return;
+          toast({
+            title: t('profileForm.toast.transcribeFailed'),
+            description: error.message || t('profileForm.toast.transcribeFailedFallback'),
+            variant: 'destructive',
+          });
+        },
+      },
+    );
   }
 
   function handleCancelRecording() {
@@ -811,6 +827,7 @@ export function ProfileForm() {
   }
 
   async function handleOpenChange(newOpen: boolean) {
+    if (!newOpen) transcribe.reset();
     if (!newOpen && isCreating) {
       // Save draft when closing the create modal
       const values = form.getValues();
@@ -1420,7 +1437,10 @@ export function ProfileForm() {
                 <Button
                   type="submit"
                   disabled={
-                    createProfile.isPending || updateProfile.isPending || addSample.isPending
+                    createProfile.isPending ||
+                    updateProfile.isPending ||
+                    addSample.isPending ||
+                    (isCreating && voiceSource === 'clone' && isValidatingAudio)
                   }
                 >
                   {createProfile.isPending || updateProfile.isPending || addSample.isPending

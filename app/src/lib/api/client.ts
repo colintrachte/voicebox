@@ -420,7 +420,8 @@ class ApiClient {
       body: formData,
     });
 
-    if (!response.ok) {
+    // A 202 contains a download notice. It has no transcript to apply.
+    if (response.status === 202 || !response.ok) {
       const error = await response.json().catch(() => ({
         detail: response.statusText,
       }));

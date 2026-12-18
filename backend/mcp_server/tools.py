@@ -12,6 +12,7 @@ import asyncio
 import base64 as b64
 import logging
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -298,17 +299,13 @@ def _speak_response(
 async def _transcribe_file(
     path: Path, language: str | None, model: str | None
 ) -> dict[str, Any]:
-    from ..backends import WHISPER_HF_REPOS
     from ..services import transcribe as transcribe_service
     from ..utils.audio import load_audio
 
+    # Release the settings session before decoding or running inference.
+    with contextmanager(get_db)() as db:
+        model_size = transcribe_service.resolve_stt_model(model, db)
     whisper = transcribe_service.get_whisper_model()
-    model_size = model or whisper.model_size
-    valid = list(WHISPER_HF_REPOS.keys())
-    if model_size not in valid:
-        raise ValueError(
-            f"Invalid STT model '{model_size}'. Must be one of: {', '.join(valid)}"
-        )
 
     # load_audio is sync; keep the event loop responsive.
     audio, sr = await asyncio.to_thread(load_audio, str(path))

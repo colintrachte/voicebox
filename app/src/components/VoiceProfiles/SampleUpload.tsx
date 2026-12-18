@@ -37,7 +37,8 @@ const sampleSchema = z.object({
   referenceText: z
     .string()
     .min(1, 'Reference text is required')
-    .max(1000, 'Reference text must be less than 1000 characters'),
+    .max(1000, 'Reference text must be less than 1000 characters')
+    .refine((text) => text.trim().length > 0, 'Reference text is required'),
 });
 
 type SampleFormValues = z.infer<typeof sampleSchema>;
@@ -141,7 +142,7 @@ export function SampleUpload({ profileId, open, onOpenChange }: SampleUploadProp
     }
   }, [systemRecordingError, toast]);
 
-  async function handleTranscribe() {
+  function handleTranscribe() {
     const file = form.getValues('file');
     if (!file) {
       toast({
@@ -152,18 +153,29 @@ export function SampleUpload({ profileId, open, onOpenChange }: SampleUploadProp
       return;
     }
 
-    try {
-      const language = profile?.language as 'en' | 'zh' | undefined;
-      const result = await transcribe.mutateAsync({ file, language });
-
-      form.setValue('referenceText', result.text, { shouldValidate: true });
-    } catch (error) {
-      toast({
-        title: 'Transcription failed',
-        description: error instanceof Error ? error.message : 'Failed to transcribe audio',
-        variant: 'destructive',
-      });
-    }
+    const language = profile?.language as 'en' | 'zh' | undefined;
+    const referenceText = form.getValues('referenceText');
+    transcribe.mutate(
+      { file, language },
+      {
+        onSuccess: ({ text }) => {
+          if (
+            file === form.getValues('file') &&
+            referenceText === form.getValues('referenceText')
+          ) {
+            form.setValue('referenceText', text, { shouldValidate: true });
+          }
+        },
+        onError: (error) => {
+          if (file !== form.getValues('file')) return;
+          toast({
+            title: 'Transcription failed',
+            description: error.message || 'Failed to transcribe audio',
+            variant: 'destructive',
+          });
+        },
+      },
+    );
   }
 
   async function onSubmit(data: SampleFormValues) {
@@ -191,6 +203,7 @@ export function SampleUpload({ profileId, open, onOpenChange }: SampleUploadProp
 
   function handleOpenChange(newOpen: boolean) {
     if (!newOpen) {
+      transcribe.reset();
       form.reset();
       setMode('upload');
       if (isRecording) {

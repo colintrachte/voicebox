@@ -2,14 +2,24 @@
 STT (Speech-to-Text) module - delegates to backend abstraction layer.
 """
 
-from typing import Optional
-from ..backends import get_stt_backend, STTBackend
+from sqlalchemy.orm import Session
+
+from ..backends import WHISPER_HF_REPOS, STTBackend, get_stt_backend
+from . import settings
+
+
+def resolve_stt_model(requested: str | None, db: Session) -> str:
+    """Use the Capture preference unless overridden, independent of the last loaded model."""
+    size = requested or settings.get_capture_settings(db).stt_model
+    if size not in WHISPER_HF_REPOS:
+        raise ValueError(f"Invalid model size '{size}'. Must be one of: {', '.join(WHISPER_HF_REPOS)}")
+    return size
 
 
 def get_whisper_model() -> STTBackend:
     """
     Get STT backend instance (MLX or PyTorch based on platform).
-    
+
     Returns:
         STT backend instance
     """
