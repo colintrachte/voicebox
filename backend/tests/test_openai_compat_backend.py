@@ -79,7 +79,10 @@ class FakeOpenAIServer:
 
 
 def _chat_reply(text: str, model: str = "m"):
-    return 200, {"model": model, "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}]}
+    return 200, {
+        "model": model,
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -132,7 +135,9 @@ async def test_generate_without_api_key_sends_no_authorization_header():
 
 @pytest.mark.asyncio
 async def test_generate_accepts_legacy_text_completion_shape():
-    with FakeOpenAIServer(lambda *_: (200, {"model": "m", "choices": [{"finish_reason": "stop", "text": " legacy "}]})) as server:
+    with FakeOpenAIServer(
+        lambda *_: (200, {"model": "m", "choices": [{"finish_reason": "stop", "text": " legacy "}]})
+    ) as server:
         backend = OpenAICompatLLMBackend(endpoint=server.base_url, model="m")
         assert await backend.generate(prompt="x") == "legacy"
 
@@ -361,11 +366,13 @@ async def test_redirect_cannot_forward_prompt_to_another_origin():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("reason", "model", "text"), [("length", "m", "part"), ("stop", "other", "wrong"), ("stop", "m", " ")])
+@pytest.mark.parametrize(
+    ("reason", "model", "text"), [("length", "m", "part"), ("stop", "other", "wrong"), ("stop", "m", " ")]
+)
 async def test_unusable_local_reply(reason, model, text):
     status, reply = _chat_reply(text, model)
     reply["choices"][0]["finish_reason"] = reason
     with FakeOpenAIServer(lambda *_: (status, reply)) as server:
         backend = OpenAICompatLLMBackend(endpoint=server.base_url, model="m")
-        with pytest.raises(ValueError, match="Incomplete|Unverified|Empty"):
+        with pytest.raises(ValueError, match=r"Incomplete|Unverified|Empty"):
             await backend.generate(prompt="synthetic")
