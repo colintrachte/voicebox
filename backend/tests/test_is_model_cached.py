@@ -55,7 +55,15 @@ def test_orphaned_incomplete_blob_does_not_block_cache_hit(tmp_path, monkeypatch
     completed_blob = blobs_dir / "deadbeef"
     completed_blob.write_bytes(b"weights")
     (blobs_dir / "deadbeef.incomplete").write_bytes(b"stale partial")
-    (snapshots_dir / "model.safetensors").symlink_to(completed_blob)
+    snapshot = snapshots_dir / "model.safetensors"
+    try:
+        snapshot.symlink_to(completed_blob)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Hugging Face also supports copied snapshots on Windows without
+        # Developer Mode or the privilege to create symbolic links.
+        snapshot.write_bytes(completed_blob.read_bytes())
 
     assert is_model_cached(repo) is True
 

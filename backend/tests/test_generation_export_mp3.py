@@ -93,7 +93,7 @@ def test_encode_audio_rejects_unknown_format(tmp_path):
 
 
 def test_find_ffmpeg_honours_override_dir(tmp_path, monkeypatch):
-    fake = tmp_path / "ffmpeg"
+    fake = tmp_path / ("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
     fake.write_text("#!/bin/sh\n")
     monkeypatch.setenv("VOICEBOX_FFMPEG_DIR", str(tmp_path))
     assert ffmpeg_util.find_ffmpeg() == str(fake)

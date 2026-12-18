@@ -4,7 +4,6 @@ Test script to debug model download progress tracking.
 
 import asyncio
 import json
-import time
 from typing import List, Dict
 import logging
 
@@ -139,11 +138,11 @@ def test_hf_progress_tracker():
 
             # Simulate downloading a file
             print("  Simulating download with tqdm...")
-            total_size = 1000
+            # The tracker suppresses small config files below one megabyte.
+            total_size = 1_000_000
             with tqdm(total=total_size, desc="model.bin", unit="B", unit_scale=True) as pbar:
-                for chunk in range(0, total_size, 100):
-                    pbar.update(100)
-                    time.sleep(0.01)
+                for _ in range(10):
+                    pbar.update(total_size // 10)
 
             print(f"  Captured {len(captured_progress)} progress updates")
             assert len(captured_progress) > 0, "Should have captured progress updates"
@@ -151,9 +150,12 @@ def test_hf_progress_tracker():
             # Verify progress increases
             last_downloaded = 0
             for downloaded, total, filename in captured_progress:
+                assert filename == "model.bin"
                 assert downloaded >= last_downloaded, "Downloaded bytes should increase"
                 assert total == total_size, "Total should be consistent"
                 last_downloaded = downloaded
+
+            assert last_downloaded == total_size
 
             print("✓ Test 3 PASSED\n")
             return True

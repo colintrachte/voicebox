@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.hf_offline_patch import force_offline_if_cached  # noqa: E402
 
 
-def _nest_opposite_modes_in_subprocess(queue):
+def _nest_opposite_modes_in_subprocess(queue, ready):
     """Module-level so it's picklable for multiprocessing's spawn start method.
 
     Runs in a fresh child process rather than a thread of the test process,
@@ -36,6 +36,7 @@ def _nest_opposite_modes_in_subprocess(queue):
     terminated by the parent after the timeout, and either way the test
     process's own state was never touched.
     """
+    ready.set()
     try:
         with force_offline_if_cached(False, "outer-uncached"), force_offline_if_cached(
             True, "inner-cached"
@@ -137,11 +138,13 @@ def test_concurrent_threads_share_offline_window():
     assert original == _hf_const().HF_HUB_OFFLINE
 
 
-def test_uncached_load_never_observes_offline_flag_from_concurrent_cached_load():
+def test_uncached_load_never_observes_offline_flag_from_concurrent_cached_load(monkeypatch):
     """An uncached (network-needing) load must never inherit the forced
     offline mode of a concurrent, unrelated cached load — even when both
     start at nearly the same time.
     """
+    # Start online even when the surrounding test suite runs offline.
+    monkeypatch.setattr(_hf_const(), "HF_HUB_OFFLINE", False)
     original = _hf_const().HF_HUB_OFFLINE
     observations: list[bool] = []
     errors: list[Exception] = []
@@ -190,8 +193,15 @@ def test_nesting_opposite_mode_on_same_thread_raises_instead_of_deadlocking():
     """
     ctx = multiprocessing.get_context("spawn")
     queue = ctx.Queue()
-    proc = ctx.Process(target=_nest_opposite_modes_in_subprocess, args=(queue,))
+    ready = ctx.Event()
+    proc = ctx.Process(target=_nest_opposite_modes_in_subprocess, args=(queue, ready))
     proc.start()
+    # A spawned Windows interpreter imports transformers before it reaches
+    # the guard. Keep that startup separate from the five-second deadlock test.
+    if not ready.wait(timeout=30):
+        proc.terminate()
+        proc.join(timeout=2)
+        pytest.fail("child did not finish importing the offline guard")
     proc.join(timeout=5)
 
     if proc.is_alive():
